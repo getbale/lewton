@@ -296,6 +296,11 @@ pub struct CommentHeader {
 	pub comment_list :Vec<(String, String)>,
 }
 
+/// Number of bytes of the packet a `Cursor` hasn't read yet
+fn bytes_left(rdr :&Cursor<&[u8]>) -> usize {
+	(rdr.get_ref().len() as u64).saturating_sub(rdr.position()) as usize
+}
+
 /**
 Reading the Comment header
 
@@ -313,15 +318,26 @@ pub fn read_header_comment(packet :&[u8]) -> Result<CommentHeader, HeaderReadErr
 	}
 	// First read the vendor string
 	let vendor_length = try!(rdr.read_u32::<LittleEndian>()) as usize;
+	// The lengths and the count below come straight from the packet:
+	// check them against the bytes left before allocating, so that a
+	// few corrupt bytes can't ask for gigabytes.
+	if vendor_length > bytes_left(&rdr) {
+		try!(Err(HeaderReadError::EndOfPacket));
+	}
 	let mut vendor_buf = vec![0; vendor_length]; // TODO fix this, we initialize memory for NOTHING!!! Out of some reason, this is seen as "unsafe" by rustc.
 	try!(rdr.read_exact(&mut vendor_buf));
 	let vendor = try!(String::from_utf8(vendor_buf));
 
 	// Now read the comments
 	let comment_count = try!(rdr.read_u32::<LittleEndian>()) as usize;
-	let mut comment_list = Vec::with_capacity(comment_count);
+	// Every comment takes at least its 4 byte length field.
+	let mut comment_list = Vec::with_capacity(
+		::std::cmp::min(comment_count, bytes_left(&rdr) / 4));
 	for _ in 0 .. comment_count {
 		let comment_length = try!(rdr.read_u32::<LittleEndian>()) as usize;
+		if comment_length > bytes_left(&rdr) {
+			try!(Err(HeaderReadError::EndOfPacket));
+		}
 		let mut comment_buf = vec![0; comment_length]; // TODO fix this, we initialize memory for NOTHING!!! Out of some reason, this is seen as "unsafe" by rustc.
 		try!(rdr.read_exact(&mut comment_buf));
 		let comment = match String::from_utf8(comment_buf) {
@@ -1298,5 +1314,56 @@ mod codebook_limit_tests {
 		assert_eq!(cb.codebook_vq_lookup_vec.map(|v| v.len()), Some(16 << 16));
 		// A small two-entry, one-dimension codebook parses too.
 		assert!(read(&ordered_codebook(1, 2, 1, 64)).is_ok());
+	}
+}
+
+#[cfg(test)]
+mod comment_limit_tests {
+	use super::*;
+
+	fn comment_header(vendor_len :u32, vendor :&[u8], count :u32,
+			comments :&[(u32, &[u8])]) -> Vec<u8> {
+		let mut p = vec![3];
+		p.extend_from_slice(b"vorbis");
+		p.extend_from_slice(&vendor_len.to_le_bytes());
+		p.extend_from_slice(vendor);
+		p.extend_from_slice(&count.to_le_bytes());
+		for &(len, data) in comments {
+			p.extend_from_slice(&len.to_le_bytes());
+			p.extend_from_slice(data);
+		}
+		p.push(1); // framing
+		p
+	}
+
+	fn is_eop(r :Result<CommentHeader, HeaderReadError>) -> bool {
+		match r { Err(HeaderReadError::EndOfPacket) => true, _ => false }
+	}
+
+	#[test]
+	fn valid_header_parses() {
+		let p = comment_header(3, b"abc", 1, &[(5, b"A=xyz")]);
+		let h = read_header_comment(&p).ok().unwrap();
+		assert_eq!(h.vendor, "abc");
+		assert_eq!(h.comment_list, vec![("A".to_string(), "xyz".to_string())]);
+	}
+
+	#[test]
+	fn huge_vendor_length_fails_without_allocating() {
+		let p = comment_header(0xffff_ffff, b"abc", 0, &[]);
+		assert!(is_eop(read_header_comment(&p)));
+	}
+
+	#[test]
+	fn huge_comment_count_fails_without_allocating() {
+		// Without the cap this reserves 0xffffffff * 48 bytes up front.
+		let p = comment_header(0, b"", 0xffff_ffff, &[(5, b"A=xyz")]);
+		assert!(is_eop(read_header_comment(&p)));
+	}
+
+	#[test]
+	fn huge_comment_length_fails_without_allocating() {
+		let p = comment_header(0, b"", 1, &[(0xffff_fff0, b"A=xyz")]);
+		assert!(is_eop(read_header_comment(&p)));
 	}
 }
