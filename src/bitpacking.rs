@@ -365,6 +365,11 @@ impl <'a> BitpackCursor <'a> {
 		return BitpackCursor::<'a> { bit_cursor: 0, byte_cursor: 0, inner: arr };
 	}
 
+	/// Returns the number of bits that are left to be read
+	pub fn bits_left(&self) -> usize {
+		(self.inner.len() * 8).saturating_sub(self.byte_cursor * 8 + self.bit_cursor as usize)
+	}
+
 	// Unsigned, non-dynamic reader methods
 
 	// u32 based

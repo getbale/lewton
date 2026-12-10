@@ -663,6 +663,11 @@ fn test_lookup1_values() {
 	assert_eq!(lookup1_values(400, 0), std::u32::MAX);
 }
 
+/// Largest codebook dimension count accepted (FFmpeg uses the same limit)
+const MAX_CODEBOOK_DIMENSIONS :u16 = 16;
+/// Largest codebook entry count accepted (FFmpeg uses the same limit)
+const MAX_CODEBOOK_ENTRIES :u32 = 1 << 16;
+
 /// Reads a codebook which is part of the setup header packet.
 fn read_codebook(rdr :&mut BitpackCursor) -> Result<Codebook, HeaderReadError> {
 
@@ -677,9 +682,29 @@ fn read_codebook(rdr :&mut BitpackCursor) -> Result<Codebook, HeaderReadError> {
 	let codebook_entries = try!(rdr.read_u24());
 	let ordered = try!(rdr.read_bit_flag());
 
+	// The spec allows up to 65535 dimensions and 2^24 - 1 entries,
+	// but the VQ lookup table built below holds dimensions * entries
+	// floats, so header values near the maximum ask for terabytes from
+	// a packet of a few bytes. No known encoder comes close: libvorbis
+	// uses at most 8 dimensions and a few thousand entries. Use the same
+	// limits as FFmpeg's decoder (1 to 16 dimensions, at most 2^16
+	// entries), which bounds the lookup table to 4 MiB per codebook.
+	if codebook_dimensions == 0 || codebook_dimensions > MAX_CODEBOOK_DIMENSIONS {
+		try!(Err(HeaderReadError::HeaderBadFormat));
+	}
+	if codebook_entries > MAX_CODEBOOK_ENTRIES {
+		try!(Err(HeaderReadError::HeaderBadFormat));
+	}
+
 	// 3. Read the codeword lengths
-	let mut codebook_codeword_lengths = Vec::with_capacity(
-		convert_to_usize!(codebook_entries, u32));
+	// In the unordered encoding, every entry takes at least one bit,
+	// so never reserve more entries than there are bits left.
+	let lengths_capacity = if ordered {
+		codebook_entries as usize
+	} else {
+		::std::cmp::min(codebook_entries as usize, rdr.bits_left())
+	};
+	let mut codebook_codeword_lengths = Vec::with_capacity(lengths_capacity);
 	if !ordered {
 		let sparse = try!(rdr.read_bit_flag());
 		for _ in 0 .. codebook_entries {
@@ -735,6 +760,12 @@ fn read_codebook(rdr :&mut BitpackCursor) -> Result<Codebook, HeaderReadError> {
 		} else {
 			codebook_entries as u64 * codebook_dimensions as u64
 		};
+		// Each multiplicand takes codebook_value_bits bits: fail before
+		// allocating if the packet is too short to hold them all.
+		if codebook_lookup_values.saturating_mul(codebook_value_bits as u64) >
+				rdr.bits_left() as u64 {
+			try!(Err(HeaderReadError::EndOfPacket));
+		}
 		let mut codebook_multiplicands = Vec::with_capacity(
 			convert_to_usize!(codebook_lookup_values, u64));
 		for _ in 0 .. codebook_lookup_values {
@@ -1149,4 +1180,111 @@ pub fn read_header_setup(packet :&[u8], audio_channels :u8, blocksizes :(u8, u8)
 		mappings,
 		modes,
 	});
+}
+
+#[cfg(test)]
+mod codebook_limit_tests {
+	use super::*;
+
+	/// LSB-first bit writer, the packing Vorbis uses
+	struct BitWriter {
+		buf :Vec<u8>,
+		bit :usize,
+	}
+
+	impl BitWriter {
+		fn new() -> Self {
+			BitWriter { buf : Vec::new(), bit : 0 }
+		}
+		fn put(&mut self, val :u64, bits :u32) {
+			for i in 0 .. bits {
+				if self.bit % 8 == 0 {
+					self.buf.push(0);
+				}
+				if (val >> i) & 1 == 1 {
+					*self.buf.last_mut().unwrap() |= 1 << (self.bit % 8);
+				}
+				self.bit += 1;
+			}
+		}
+	}
+
+	/// A codebook with every entry in one ordered run of codeword length
+	/// `len`, followed by a lookup of the given type with 1-bit
+	/// multiplicands. `payload_bytes` zero bytes follow as multiplicand data.
+	fn ordered_codebook_len(dims :u64, entries :u64, len :u64, lookup_type :u64,
+			payload_bytes :usize) -> Vec<u8> {
+		let mut w = BitWriter::new();
+		w.put(0x564342, 24);
+		w.put(dims, 16);
+		w.put(entries, 24);
+		w.put(1, 1); // ordered
+		w.put(len - 1, 5); // first codeword length
+		w.put(entries, ::ilog(entries) as u32); // all entries in one run
+		w.put(lookup_type, 4);
+		w.put(0, 32); // minimum value
+		w.put(0, 32); // delta value
+		w.put(0, 4); // value bits: 1
+		w.put(0, 1); // sequence_p
+		for _ in 0 .. payload_bytes {
+			w.put(0, 8);
+		}
+		w.buf
+	}
+
+	fn ordered_codebook(dims :u64, entries :u64, lookup_type :u64,
+			payload_bytes :usize) -> Vec<u8> {
+		ordered_codebook_len(dims, entries, 1, lookup_type, payload_bytes)
+	}
+
+	fn read(data :&[u8]) -> Result<Codebook, HeaderReadError> {
+		read_codebook(&mut BitpackCursor::new(data))
+	}
+
+	#[test]
+	fn rejects_huge_dimensions() {
+		// 65535 dimensions * (2^24 - 1) entries: without the limit this
+		// asks for a ~4.4 TB lookup table from a 92 byte codebook.
+		let cb = ordered_codebook(65535, (1 << 24) - 1, 1, 64);
+		assert!(cb.len() < 100);
+		assert!(match read(&cb) { Err(HeaderReadError::HeaderBadFormat) => true, _ => false });
+		let cb = ordered_codebook(17, 2, 1, 64);
+		assert!(match read(&cb) { Err(HeaderReadError::HeaderBadFormat) => true, _ => false });
+	}
+
+	#[test]
+	fn rejects_zero_dimensions() {
+		let cb = ordered_codebook(0, 2, 0, 64);
+		assert!(match read(&cb) { Err(HeaderReadError::HeaderBadFormat) => true, _ => false });
+	}
+
+	#[test]
+	fn rejects_too_many_entries() {
+		// 8 dimensions * 2 000 000 entries: without the limit this
+		// builds a 64 MB lookup table from a 92 byte codebook.
+		let cb = ordered_codebook(8, 2_000_000, 1, 64);
+		assert!(match read(&cb) { Err(HeaderReadError::HeaderBadFormat) => true, _ => false });
+		let cb = ordered_codebook(1, (1 << 16) + 1, 0, 64);
+		assert!(match read(&cb) { Err(HeaderReadError::HeaderBadFormat) => true, _ => false });
+	}
+
+	#[test]
+	fn multiplicands_must_fit_in_packet() {
+		// One dimension, 2^16 entries: lookup type 1 wants 2^16
+		// one-bit multiplicands (8 KiB), but the packet has 64 bytes.
+		let cb = ordered_codebook(1, 1 << 16, 1, 64);
+		assert!(match read(&cb) { Err(HeaderReadError::EndOfPacket) => true, _ => false });
+	}
+
+	#[test]
+	fn limits_are_inclusive() {
+		// 16 dimensions and 2^16 entries of codeword length 16 (a complete
+		// Huffman tree) are accepted; lookup type 1 then needs
+		// lookup1_values(2^16, 16) = 2 multiplicands.
+		let cb = ordered_codebook_len(16, 1 << 16, 16, 1, 64);
+		let cb = read(&cb).ok().expect("codebook at the limits must parse");
+		assert_eq!(cb.codebook_vq_lookup_vec.map(|v| v.len()), Some(16 << 16));
+		// A small two-entry, one-dimension codebook parses too.
+		assert!(read(&ordered_codebook(1, 2, 1, 64)).is_ok());
+	}
 }
