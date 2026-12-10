@@ -747,6 +747,12 @@ fn read_codebook(rdr :&mut BitpackCursor) -> Result<Codebook, HeaderReadError> {
 		// Not decodable per vorbis spec
 		try!(Err(HeaderReadError::HeaderBadFormat));
 	}
+	if codebook_lookup_type == 2 {
+		// Allowed by the spec, but no known encoder writes it, and it
+		// stores dimensions * entries multiplicands (up to 1M with the
+		// limits above). FFmpeg's decoder rejects it as well.
+		try!(Err(HeaderReadError::HeaderBadFormat));
+	}
 	let codebook_lookup :Option<CodebookVqLookup> =
 	if codebook_lookup_type == 0 {
 		None
@@ -1274,6 +1280,12 @@ mod codebook_limit_tests {
 		// one-bit multiplicands (8 KiB), but the packet has 64 bytes.
 		let cb = ordered_codebook(1, 1 << 16, 1, 64);
 		assert!(match read(&cb) { Err(HeaderReadError::EndOfPacket) => true, _ => false });
+	}
+
+	#[test]
+	fn rejects_lookup_type_2() {
+		let cb = ordered_codebook(1, 2, 2, 64);
+		assert!(match read(&cb) { Err(HeaderReadError::HeaderBadFormat) => true, _ => false });
 	}
 
 	#[test]
