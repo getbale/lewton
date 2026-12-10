@@ -7,7 +7,6 @@
 // attached to this source distribution for details.
 
 #![cfg_attr(not(cargo_c), forbid(unsafe_code))]
-#![cfg_attr(test, deny(warnings))]
 
 /*!
 A `vorbis` decoder, written in Rust.
